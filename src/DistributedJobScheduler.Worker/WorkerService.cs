@@ -12,6 +12,7 @@ public sealed class WorkerService(IJobRepository repository, IJobQueue queue, Wo
         var workerId = registry.Register();
         var concurrency = GetPositiveInt("WORKER_CONCURRENCY", 4);
         var drainTimeout = TimeSpan.FromSeconds(GetPositiveInt("WORKER_SHUTDOWN_DRAIN_SECONDS", 20));
+        var queueLeaseDuration = TimeSpan.FromSeconds(GetPositiveInt("WORKER_QUEUE_LEASE_SECONDS", 30));
         using var semaphore = new SemaphoreSlim(concurrency, concurrency);
         using var executionCancellation = new CancellationTokenSource();
         var activeTasks = new ConcurrentDictionary<long, Task>();
@@ -23,7 +24,7 @@ public sealed class WorkerService(IJobRepository repository, IJobQueue queue, Wo
             while (!cancellationToken.IsCancellationRequested)
             {
                 await semaphore.WaitAsync(cancellationToken);
-                var message = await queue.TryDequeueAsync(workerId, DateTimeOffset.UtcNow, TimeSpan.FromSeconds(30), cancellationToken);
+                var message = await queue.TryDequeueAsync(workerId, DateTimeOffset.UtcNow, queueLeaseDuration, cancellationToken);
                 if (message is null)
                 {
                     semaphore.Release();
@@ -72,7 +73,7 @@ public sealed class WorkerService(IJobRepository repository, IJobQueue queue, Wo
     {
         try
         {
-            await ExecuteAsync(message, workerId, semaphore, cancellationToken);
+            await ExecuteAsync(message, workerId, semaphore, cancellationToken, queueLeaseDuration);
         }
         catch (Exception exception)
         {
@@ -88,24 +89,28 @@ public sealed class WorkerService(IJobRepository repository, IJobQueue queue, Wo
         }
     }
 
-    private async Task ExecuteAsync(QueueMessage message, string workerId, SemaphoreSlim semaphore, CancellationToken cancellationToken)
+    private async Task ExecuteAsync(QueueMessage message, string workerId, SemaphoreSlim semaphore, CancellationToken cancellationToken, TimeSpan queueLeaseDuration)
     {
         var startedAt = Stopwatch.GetTimestamp();
+        using var queueLeaseCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var queueLeaseLost = 0;
+        var queueLeaseRenewalTask = RenewQueueMessageLeaseAsync(message.Id, workerId, queueLeaseDuration, queueLeaseCancellation, () => { Interlocked.Exchange(ref queueLeaseLost, 1); queueLeaseCancellation.Cancel(); });
+        var processingToken = queueLeaseCancellation.Token;
         using var activity = JobSchedulerTelemetry.StartActivity("worker.execute");
         activity?.SetTag("worker.id", workerId);
         activity?.SetTag("execution.id", message.ExecutionId);
         try
         {
-            var execution = await repository.GetExecutionAsync(message.ExecutionId, cancellationToken);
+            var execution = await repository.GetExecutionAsync(message.ExecutionId, processingToken);
             if (execution is null)
             {
-                await queue.AcknowledgeAsync(message.Id, workerId, cancellationToken);
+                await queue.AcknowledgeAsync(message.Id, workerId, processingToken);
                 return;
             }
 
             if (execution.Status is JobExecutionStatus.Succeeded or JobExecutionStatus.Cancelled)
             {
-                await queue.AcknowledgeAsync(message.Id, workerId, cancellationToken);
+                await queue.AcknowledgeAsync(message.Id, workerId, processingToken);
                 return;
             }
 
@@ -119,14 +124,14 @@ public sealed class WorkerService(IJobRepository repository, IJobQueue queue, Wo
                     CompletedAt = null,
                     FailureReason = null
                 };
-                await repository.UpdateExecutionAsync(execution, cancellationToken);
+                await repository.UpdateExecutionAsync(execution, processingToken);
                 logger.LogInformation("Execution {ExecutionId} replayed from the DLQ.", execution.Id);
             }
 
-            var job = await repository.GetAsync(message.JobId, cancellationToken);
+            var job = await repository.GetAsync(message.JobId, processingToken);
             if (job is null)
             {
-                await queue.AcknowledgeAsync(message.Id, workerId, cancellationToken);
+                await queue.AcknowledgeAsync(message.Id, workerId, processingToken);
                 return;
             }
 
@@ -138,20 +143,20 @@ public sealed class WorkerService(IJobRepository repository, IJobQueue queue, Wo
                     CompletedAt = DateTimeOffset.UtcNow,
                     FailureReason = "Job was cancelled before execution."
                 };
-                await repository.UpdateExecutionAsync(cancelled, cancellationToken);
-                await queue.AcknowledgeAsync(message.Id, workerId, cancellationToken);
+                await repository.UpdateExecutionAsync(cancelled, processingToken);
+                await queue.AcknowledgeAsync(message.Id, workerId, processingToken);
                 return;
             }
 
             if (job.Status != JobStatus.Active)
             {
-                await queue.RequeueAsync(message.Id, workerId, DateTimeOffset.UtcNow.AddSeconds(1), cancellationToken);
+                await queue.RequeueAsync(message.Id, workerId, DateTimeOffset.UtcNow.AddSeconds(1), processingToken);
                 return;
             }
 
-            if (!await repository.AreDependenciesSatisfiedAsync(job.Id, cancellationToken))
+            if (!await repository.AreDependenciesSatisfiedAsync(job.Id, processingToken))
             {
-                if (await repository.HasFailedDependencyAsync(job.Id, cancellationToken))
+                if (await repository.HasFailedDependencyAsync(job.Id, processingToken))
                 {
                     var blocked = execution with
                     {
@@ -159,12 +164,12 @@ public sealed class WorkerService(IJobRepository repository, IJobQueue queue, Wo
                         CompletedAt = DateTimeOffset.UtcNow,
                         FailureReason = "A required dependency failed without a successful completion."
                     };
-                    await repository.UpdateExecutionAsync(blocked, cancellationToken);
-                    await queue.AcknowledgeAsync(message.Id, workerId, cancellationToken);
+                    await repository.UpdateExecutionAsync(blocked, processingToken);
+                    await queue.AcknowledgeAsync(message.Id, workerId, processingToken);
                     return;
                 }
 
-                await queue.RequeueAsync(message.Id, workerId, DateTimeOffset.UtcNow.AddSeconds(1), cancellationToken);
+                await queue.RequeueAsync(message.Id, workerId, DateTimeOffset.UtcNow.AddSeconds(1), processingToken);
                 return;
             }
 
@@ -178,9 +183,9 @@ public sealed class WorkerService(IJobRepository repository, IJobQueue queue, Wo
                     job.MaxConcurrentExecutions,
                     job.TenantId,
                     job.ConcurrencyGroup,
-                    cancellationToken))
+                    processingToken))
             {
-                await queue.RequeueAsync(message.Id, workerId, DateTimeOffset.UtcNow.AddSeconds(1), cancellationToken);
+                await queue.RequeueAsync(message.Id, workerId, DateTimeOffset.UtcNow.AddSeconds(1), processingToken);
                 return;
             }
 
@@ -195,10 +200,10 @@ public sealed class WorkerService(IJobRepository repository, IJobQueue queue, Wo
                 LeaseUntil = now.Add(executionLease)
             };
 
-            if (!await repository.TryUpdateExecutionAsync(running, workerId, DateTimeOffset.UtcNow, cancellationToken))
+            if (!await repository.TryUpdateExecutionAsync(running, workerId, DateTimeOffset.UtcNow, processingToken))
             {
-                await queue.RequeueAsync(message.Id, workerId, DateTimeOffset.UtcNow.AddSeconds(1), cancellationToken);
-                await repository.ReleaseExecutionLeaseAsync(message.ExecutionId, workerId, cancellationToken);
+                await queue.RequeueAsync(message.Id, workerId, DateTimeOffset.UtcNow.AddSeconds(1), processingToken);
+                await repository.ReleaseExecutionLeaseAsync(message.ExecutionId, workerId, processingToken);
                 return;
             }
 
@@ -209,7 +214,7 @@ public sealed class WorkerService(IJobRepository repository, IJobQueue queue, Wo
                 running.Id,
                 running.Attempt);
 
-            using var executionCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using var executionCancellation = CancellationTokenSource.CreateLinkedTokenSource(processingToken);
             var leaseLost = false;
             var renewalTask = RenewExecutionLeaseAsync(
                 message.ExecutionId,
@@ -242,26 +247,30 @@ public sealed class WorkerService(IJobRepository repository, IJobQueue queue, Wo
                 };
                 JobSchedulerTelemetry.ExecutionDuration.Record(Stopwatch.GetElapsedTime(startedAt).TotalSeconds);
 
-                if (!await repository.TryUpdateExecutionAsync(completed, workerId, DateTimeOffset.UtcNow, cancellationToken))
+                if (!await repository.TryUpdateExecutionAsync(completed, workerId, DateTimeOffset.UtcNow, processingToken))
                 {
                     logger.LogWarning("Execution {ExecutionId} could not commit completion because its lease was lost.", completed.Id);
                     return;
                 }
 
-                await queue.AcknowledgeAsync(message.Id, workerId, cancellationToken);
+                await queue.AcknowledgeAsync(message.Id, workerId, processingToken);
                 return;
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && leaseLost)
+            catch (OperationCanceledException) when (!processingToken.IsCancellationRequested && leaseLost)
             {
                 logger.LogWarning("Execution {ExecutionId} stopped because its lease was reclaimed.", running.Id);
             }
+            catch (OperationCanceledException) when (Volatile.Read(ref queueLeaseLost) == 1)
+            {
+                logger.LogWarning("Execution {ExecutionId} stopped after queue lease loss.", running.Id);
+            }
             catch (TimeoutException)
             {
-                await HandleFailureAsync(message, workerId, new TimeoutException("Worker execution exceeded the configured timeout."), cancellationToken);
+                await HandleFailureAsync(message, workerId, new TimeoutException("Worker execution exceeded the configured timeout."), processingToken);
             }
             catch (Exception exception)
             {
-                await HandleFailureAsync(message, workerId, exception, cancellationToken);
+                await HandleFailureAsync(message, workerId, exception, processingToken);
             }
             finally
             {
@@ -275,12 +284,18 @@ public sealed class WorkerService(IJobRepository repository, IJobQueue queue, Wo
                 }
             }
         }
+        catch (OperationCanceledException) when (Volatile.Read(ref queueLeaseLost) == 1)
+        {
+            logger.LogWarning("Worker {WorkerId} abandoned message {MessageId} after queue lease loss.", workerId, message.Id);
+        }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             await queue.RequeueAsync(message.Id, workerId, DateTimeOffset.UtcNow, CancellationToken.None);
         }
         finally
         {
+            queueLeaseCancellation.Cancel();
+            await queueLeaseRenewalTask;
             semaphore.Release();
         }
     }
@@ -328,6 +343,30 @@ public sealed class WorkerService(IJobRepository repository, IJobQueue queue, Wo
         await queue.RequeueAsync(message.Id, workerId, DateTimeOffset.UtcNow.Add(delay), cancellationToken);
         await repository.ReleaseExecutionLeaseAsync(message.ExecutionId, workerId, cancellationToken);
         logger.LogWarning("Execution {ExecutionId} failed on attempt {Attempt}; retrying after {Delay}.", failed.Id, failed.Attempt, delay);
+    }
+
+    private async Task RenewQueueMessageLeaseAsync(Guid messageId, string workerId, TimeSpan leaseDuration, CancellationTokenSource cancellation, Action leaseLost)
+    {
+        var interval = TimeSpan.FromMilliseconds(Math.Max(100, leaseDuration.TotalMilliseconds / 3));
+        try
+        {
+            while (!cancellation.IsCancellationRequested)
+            {
+                await Task.Delay(interval, cancellation.Token);
+                if (!await queue.RenewVisibilityLeaseAsync(messageId, workerId, DateTimeOffset.UtcNow, leaseDuration, cancellation.Token))
+                {
+                    logger.LogWarning("Worker {WorkerId} could not renew queue message {MessageId}; ownership has expired or changed.", workerId, messageId);
+                    leaseLost();
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Queue lease renewal failed for message {MessageId}; stopping processing.", messageId);
+            leaseLost();
+        }
     }
 
     private async Task RenewExecutionLeaseAsync(
