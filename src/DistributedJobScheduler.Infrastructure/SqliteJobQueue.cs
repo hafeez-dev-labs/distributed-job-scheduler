@@ -34,8 +34,9 @@ public sealed class SqliteJobQueue : IJobQueue
 
         await using var connection = OpenConnection();
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        var nowText = now.ToString("O");
-        var leaseUntil = now.Add(visibilityTimeout).ToString("O");
+        if (visibilityTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(visibilityTimeout));
+        var nowText = now.ToUniversalTime().ToString("O");
+        var leaseUntil = now.ToUniversalTime().Add(visibilityTimeout).ToString("O");
 
         string? messageId;
         await using (var select = connection.CreateCommand())
@@ -91,9 +92,10 @@ public sealed class SqliteJobQueue : IJobQueue
     {
         await using var connection = OpenConnection();
         await using var command = connection.CreateCommand();
-        command.CommandText = "DELETE FROM QueueMessages WHERE Id = $id AND LeaseOwner = $owner";
+        command.CommandText = "DELETE FROM QueueMessages WHERE Id = $id AND LeaseOwner = $owner AND LeasedUntil > $now";
         command.Parameters.AddWithValue("$id", messageId.ToString());
         command.Parameters.AddWithValue("$owner", consumer);
+        command.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
         if (await command.ExecuteNonQueryAsync(cancellationToken) == 1)
             return true;
 
@@ -107,10 +109,80 @@ public sealed class SqliteJobQueue : IJobQueue
     {
         await using var connection = OpenConnection();
         await using var command = connection.CreateCommand();
-        command.CommandText = "UPDATE QueueMessages SET LeaseOwner = NULL, LeasedUntil = NULL WHERE Id = $id AND LeaseOwner = $owner";
+        command.CommandText = "UPDATE QueueMessages SET LeaseOwner = NULL, LeasedUntil = NULL WHERE Id = $id AND LeaseOwner = $owner AND LeasedUntil > $now";
         command.Parameters.AddWithValue("$id", messageId.ToString());
         command.Parameters.AddWithValue("$owner", consumer);
+        command.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    public async Task<bool> RenewVisibilityLeaseAsync(Guid messageId, string consumer, DateTimeOffset now, TimeSpan visibilityTimeout, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(consumer)) throw new ArgumentException("Consumer is required.", nameof(consumer));
+        if (visibilityTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(visibilityTimeout));
+        await using var connection = OpenConnection();
+        await using var command = connection.CreateCommand();
+        command.CommandText = "UPDATE QueueMessages SET LeasedUntil = $until WHERE Id = $id AND LeaseOwner = $owner AND LeasedUntil > $now";
+        command.Parameters.AddWithValue("$id", messageId.ToString());
+        command.Parameters.AddWithValue("$owner", consumer);
+        command.Parameters.AddWithValue("$now", now.ToUniversalTime().ToString("O"));
+        command.Parameters.AddWithValue("$until", now.ToUniversalTime().Add(visibilityTimeout).ToString("O"));
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    public async Task<bool> RequeueAsync(Guid messageId, string consumer, DateTimeOffset availableAt, CancellationToken cancellationToken = default)
+    {
+        await using var connection = OpenConnection();
+        await using var command = connection.CreateCommand();
+        command.CommandText = "UPDATE QueueMessages SET AvailableAt = $availableAt, LeaseOwner = NULL, LeasedUntil = NULL WHERE Id = $id AND LeaseOwner = $owner AND LeasedUntil > $now";
+        command.Parameters.AddWithValue("$id", messageId.ToString());
+        command.Parameters.AddWithValue("$owner", consumer);
+        command.Parameters.AddWithValue("$availableAt", availableAt.ToUniversalTime().ToString("O"));
+        command.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    public async Task<bool> DeadLetterAsync(Guid messageId, string consumer, JobExecution execution, string reason, CancellationToken cancellationToken = default)
+    {
+        await using var connection = OpenConnection();
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var now = DateTimeOffset.UtcNow.ToString("O");
+        await using var insert = connection.CreateCommand();
+        insert.Transaction = transaction;
+        insert.CommandText = "INSERT INTO QueueDeadLetters (Id, ExecutionId, JobId, Priority, AvailableAt, Reason, DeadLetteredAt) SELECT Id, ExecutionId, JobId, Priority, AvailableAt, $reason, $now FROM QueueMessages WHERE Id = $id AND ExecutionId = $executionId AND LeaseOwner = $owner AND LeasedUntil > $now";
+        insert.Parameters.AddWithValue("$reason", reason);
+        insert.Parameters.AddWithValue("$now", now);
+        insert.Parameters.AddWithValue("$id", messageId.ToString());
+        insert.Parameters.AddWithValue("$executionId", execution.Id.ToString());
+        insert.Parameters.AddWithValue("$owner", consumer);
+        if (await insert.ExecuteNonQueryAsync(cancellationToken) != 1) { await transaction.RollbackAsync(cancellationToken); return false; }
+        await using var delete = connection.CreateCommand();
+        delete.Transaction = transaction;
+        delete.CommandText = "DELETE FROM QueueMessages WHERE Id = $id AND LeaseOwner = $owner AND LeasedUntil > $now";
+        delete.Parameters.AddWithValue("$id", messageId.ToString());
+        delete.Parameters.AddWithValue("$owner", consumer);
+        delete.Parameters.AddWithValue("$now", now);
+        await delete.ExecuteNonQueryAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    public async Task<int> ReplayDeadLettersAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = OpenConnection();
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var now = DateTimeOffset.UtcNow.ToString("O");
+        await using var insert = connection.CreateCommand();
+        insert.Transaction = transaction;
+        insert.CommandText = "INSERT OR IGNORE INTO QueueMessages (Id, ExecutionId, JobId, Priority, AvailableAt, LeasedUntil, LeaseOwner) SELECT Id, ExecutionId, JobId, Priority, $now, NULL, NULL FROM QueueDeadLetters";
+        insert.Parameters.AddWithValue("$now", now);
+        var count = await insert.ExecuteNonQueryAsync(cancellationToken);
+        await using var delete = connection.CreateCommand();
+        delete.Transaction = transaction;
+        delete.CommandText = "DELETE FROM QueueDeadLetters WHERE Id IN (SELECT Id FROM QueueMessages)";
+        await delete.ExecuteNonQueryAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return count;
     }
 
     private SqliteConnection OpenConnection()
@@ -135,6 +207,8 @@ public sealed class SqliteJobQueue : IJobQueue
                 LeaseOwner TEXT NULL
             );
             CREATE INDEX IF NOT EXISTS IX_QueueMessages_Availability ON QueueMessages(Priority DESC, AvailableAt, LeasedUntil);
+            CREATE TABLE IF NOT EXISTS QueueDeadLetters (Id TEXT PRIMARY KEY, ExecutionId TEXT NOT NULL UNIQUE, JobId TEXT NOT NULL, Priority INTEGER NOT NULL, AvailableAt TEXT NOT NULL, Reason TEXT NOT NULL, DeadLetteredAt TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS IX_QueueDeadLetters_DeadLetteredAt ON QueueDeadLetters(DeadLetteredAt);
             """;
         command.ExecuteNonQuery();
     }

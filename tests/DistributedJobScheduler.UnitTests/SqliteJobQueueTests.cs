@@ -58,4 +58,44 @@ public sealed class SqliteJobQueueTests
             if (File.Exists(path)) File.Delete(path);
         }
     }
+    [Fact]
+    public async Task RenewedLeaseRemainsHiddenFromOtherConsumers()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"scheduler-{Guid.NewGuid():N}.db");
+        try
+        {
+            var queue = new SqliteJobQueue($"Data Source={path}");
+            var now = DateTimeOffset.UtcNow;
+            var execution = new JobExecution(Guid.NewGuid(), Guid.NewGuid(), JobExecutionStatus.Pending);
+            await queue.EnqueueAsync(execution, JobPriority.Normal, now);
+            var first = await queue.TryDequeueAsync("worker-1", now, TimeSpan.FromSeconds(5));
+            Assert.NotNull(first);
+            Assert.True(await queue.RenewVisibilityLeaseAsync(first!.Id, "worker-1", now.AddSeconds(4), TimeSpan.FromSeconds(5)));
+            Assert.Null(await queue.TryDequeueAsync("worker-2", now.AddSeconds(6), TimeSpan.FromSeconds(5)));
+            Assert.NotNull(await queue.TryDequeueAsync("worker-2", now.AddSeconds(10), TimeSpan.FromSeconds(5)));
+        }
+        finally { if (File.Exists(path)) File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task RenewalFailsAfterExpiryAndOwnershipChanges()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"scheduler-{Guid.NewGuid():N}.db");
+        try
+        {
+            var queue = new SqliteJobQueue($"Data Source={path}");
+            var now = DateTimeOffset.UtcNow;
+            var execution = new JobExecution(Guid.NewGuid(), Guid.NewGuid(), JobExecutionStatus.Pending);
+            await queue.EnqueueAsync(execution, JobPriority.Normal, now);
+            var first = await queue.TryDequeueAsync("worker-1", now, TimeSpan.FromSeconds(5));
+            Assert.NotNull(first);
+            Assert.False(await queue.RenewVisibilityLeaseAsync(first!.Id, "worker-1", now.AddSeconds(5), TimeSpan.FromSeconds(5)));
+            var second = await queue.TryDequeueAsync("worker-2", now.AddSeconds(5), TimeSpan.FromSeconds(5));
+            Assert.NotNull(second);
+            Assert.False(await queue.RenewVisibilityLeaseAsync(first.Id, "worker-1", now.AddSeconds(6), TimeSpan.FromSeconds(5)));
+            Assert.True(await queue.RenewVisibilityLeaseAsync(second!.Id, "worker-2", now.AddSeconds(6), TimeSpan.FromSeconds(5)));
+        }
+        finally { if (File.Exists(path)) File.Delete(path); }
+    }
+
 }

@@ -100,3 +100,13 @@ DistributedJobScheduler.sln
 - Metrics, tracing, and structured logging
 - Production broker integration
 - Production deployment and load testing
+
+
+## Phase 11 — Queue Visibility Lease Renewal
+
+- [x] Queue visibility leases renew independently of execution leases.
+- [x] Renewal is conditional on current consumer ownership and an unexpired lease.
+- [x] Workers stop processing when queue ownership is lost.
+- [x] SQLite delayed requeue and dead-letter persistence/replay are implemented.
+- [x] Tests cover lease renewal, expiry, and ownership changes.
+- [x] See `docs/phase-11.md`.
